@@ -1,0 +1,53 @@
+name: Ensure main CI
+
+on:
+  workflow_run:
+    workflows: [CI, Dependabot auto-merge]
+    types: [completed]
+  # Reconcile merges that settle after the workflow_run callback.
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: ensure-main-ci
+  cancel-in-progress: false
+
+jobs:
+  ensure:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch != github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      # This privileged callback never checks out or executes PR code.
+      - name: Allow auto-merge to settle
+        if: github.event_name == 'workflow_run'
+        run: sleep 30
+      - name: Dispatch CI only when the current main commit has no run
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const {owner, repo} = context.repo;
+            const branch = context.payload.repository.default_branch;
+            const {data: commit} = await github.rest.repos.getCommit({owner, repo, ref: branch});
+            const {data} = await github.rest.actions.listWorkflowRuns({
+              owner, repo, workflow_id: 'ci.yml', branch,
+              head_sha: commit.sha, per_page: 100,
+            });
+            const existing = data.workflow_runs.find(run =>
+              run.head_sha === commit.sha && ['push', 'workflow_dispatch'].includes(run.event));
+            if (existing) {
+              await core.summary.addRaw(`CI already exists for ${commit.sha}: [${existing.conclusion || existing.status}](${existing.html_url}). No rerun requested.`).write();
+              return;
+            }
+            await github.rest.actions.createWorkflowDispatch({
+              owner, repo, workflow_id: 'ci.yml', ref: branch,
+            });
+            await core.summary.addRaw(`Dispatched CI for current ${branch} (${commit.sha}). Completion is reported by the CI workflow.`).write();
